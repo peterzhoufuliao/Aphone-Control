@@ -28,6 +28,82 @@ interface FakeWs {
 
 let instances: FakeWs[] = [];
 
+class FakeEncodedVideoChunk {
+  type: string;
+  timestamp: number;
+  data: Uint8Array;
+  constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+    this.type = init.type;
+    this.timestamp = init.timestamp;
+    this.data = init.data;
+  }
+}
+
+let decoderInstances: FakeVideoDecoder[] = [];
+
+class FakeVideoDecoder {
+  state: 'unconfigured' | 'configured' | 'closed' = 'unconfigured';
+  decodeQueueSize = 0;
+  configuredWith: VideoDecoderConfig[] = [];
+  decoded: FakeEncodedVideoChunk[] = [];
+
+  constructor(_init: unknown) {
+    decoderInstances.push(this);
+  }
+
+  static async isConfigSupported(config: VideoDecoderConfig) {
+    return { supported: config.hardwareAcceleration !== 'prefer-hardware', config };
+  }
+
+  configure(config: VideoDecoderConfig) {
+    this.configuredWith.push(config);
+    this.state = 'configured';
+  }
+
+  decode(chunk: FakeEncodedVideoChunk) {
+    this.decoded.push(chunk);
+  }
+
+  close() {
+    this.state = 'closed';
+  }
+}
+
+function makeV4Frame(
+  serial: string,
+  packetType: number,
+  seq: bigint,
+  pts: bigint,
+  width: number,
+  height: number,
+  nalData: Uint8Array,
+): ArrayBuffer {
+  const serialBytes = new TextEncoder().encode(serial);
+  const buf = new ArrayBuffer(1 + 2 + serialBytes.length + 1 + 8 + 8 + 4 + 4 + nalData.length);
+  const view = new DataView(buf);
+  let off = 0;
+  view.setUint8(off, 4); off += 1;
+  view.setUint16(off, serialBytes.length, false); off += 2;
+  new Uint8Array(buf, off, serialBytes.length).set(serialBytes); off += serialBytes.length;
+  view.setUint8(off, packetType); off += 1;
+  view.setBigUint64(off, seq, false); off += 8;
+  view.setBigUint64(off, pts, false); off += 8;
+  view.setUint32(off, width, false); off += 4;
+  view.setUint32(off, height, false); off += 4;
+  new Uint8Array(buf, off, nalData.length).set(nalData);
+  return buf;
+}
+
+// Real SPS/PPS from a scrcpy 5 H.264 stream (High profile, level 1.0).
+const CONFIG_NAL = Uint8Array.from([
+  0x00, 0x00, 0x00, 0x01,
+  0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x0a, 0x82, 0xdf, 0x7c, 0xa4, 0x14,
+  0x18, 0x18, 0x1b, 0x42, 0x84, 0xd4, 0x00,
+  0x00, 0x00, 0x01,
+  0x68, 0xee, 0x06, 0xf2, 0xc0,
+]);
+const KEY_NAL = Uint8Array.from([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+
 function installFakeWebSocket() {
   instances = [];
   (globalThis as any).WebSocket = class implements Partial<FakeWs> {
@@ -83,6 +159,9 @@ function device(serial: string, status: 'online' | 'offline' = 'online'): Device
 describe('useStream', () => {
   beforeEach(() => {
     installFakeWebSocket();
+    decoderInstances = [];
+    (globalThis as any).VideoDecoder = FakeVideoDecoder;
+    (globalThis as any).EncodedVideoChunk = FakeEncodedVideoChunk;
     useStore.setState({
       devices: [],
       disabledSerials: new Set(),
@@ -95,6 +174,8 @@ describe('useStream', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    delete (globalThis as any).VideoDecoder;
+    delete (globalThis as any).EncodedVideoChunk;
   });
 
   it('opens one WebSocket per desired device', () => {
@@ -191,6 +272,29 @@ describe('useStream', () => {
     expect(instances.length).toBe(2);
     act(() => { vi.advanceTimersByTime(10); });
     expect(instances.length).toBe(3);
+  });
+
+  it('selects a supported decoder config and decodes a keyframe buffered during setup', async () => {
+    useStore.setState({ devices: [device('a')] });
+    renderHook(() => useStream());
+    act(() => { instances[0]._open(); });
+
+    const config = makeV4Frame('a', 0, 0n, 0n, 332, 720, CONFIG_NAL);
+    const key = makeV4Frame('a', 1, 1n, 1000n, 332, 720, KEY_NAL);
+
+    await act(async () => {
+      instances[0].onmessage?.({ data: config });
+      instances[0].onmessage?.({ data: key });
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    });
+
+    expect(decoderInstances.length).toBe(1);
+    const decoder = decoderInstances[0];
+    expect(decoder.configuredWith.length).toBe(1);
+    expect(decoder.configuredWith[0].hardwareAcceleration).toBe('no-preference');
+    expect(decoder.decoded.length).toBe(1);
+    expect(decoder.decoded[0].type).toBe('key');
+    expect(decoder.decoded[0].timestamp).toBe(1000);
   });
 
   it('does not reconnect after unmount', () => {

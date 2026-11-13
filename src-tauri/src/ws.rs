@@ -16,6 +16,39 @@ const WS_FRAME_QUEUE_CAPACITY: usize = 16;
 
 pub type FrameSender = mpsc::Sender<Bytes>;
 
+/// Bind the local video WebSocket listener.
+///
+/// The socket is made non-inheritable so child processes (adb/scrcpy/WebView2)
+/// cannot keep the port bound after this process exits. On Windows adb's
+/// long-lived server process would otherwise inherit the socket and make the
+/// next launch silently fail to listen.
+pub fn bind_ws_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    set_non_inheritable(&listener)?;
+    Ok(listener)
+}
+
+#[cfg(windows)]
+pub fn set_non_inheritable<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    let handle = socket.as_raw_socket() as *mut core::ffi::c_void;
+    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_non_inheritable<S>(_socket: &S) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 pub struct WsHub {
     inner: Arc<Mutex<HashMap<String, Vec<(usize, FrameSender)>>>>,
@@ -71,17 +104,16 @@ impl WsHub {
     }
 }
 
-pub async fn run_ws_server(hub: WsHub, addr: SocketAddr) -> Result<(), String> {
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("ws bind failed: {e}"))?;
-
+pub async fn run_ws_server(hub: WsHub, listener: TcpListener) -> Result<(), String> {
     loop {
         let (stream, _) = listener
             .accept()
             .await
             .map_err(|e| format!("ws accept failed: {e}"))?;
         stream.set_nodelay(true).ok();
+        if let Err(e) = set_non_inheritable(&stream) {
+            eprintln!("ws: failed to make client socket non-inheritable: {e}");
+        }
         let hub = hub.clone();
         tokio::spawn(async move {
             let ws = match accept_async(stream).await {

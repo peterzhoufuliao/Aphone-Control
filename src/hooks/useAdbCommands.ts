@@ -2,20 +2,28 @@ import { invoke } from '@tauri-apps/api/core';
 import { useStore } from '../store';
 import type { CommandResult, DeviceResolution, Device } from '../types';
 
+export const toResolution = (d: Device): DeviceResolution => {
+  const frame = useStore.getState().streamFrames[d.serial];
+  const naturalLandscape = d.screen_width > d.screen_height;
+  const currentLandscape = frame ? frame.width > frame.height : naturalLandscape;
+  const swapped = currentLandscape !== naturalLandscape;
+
+  return {
+    serial: d.serial,
+    width: swapped ? d.screen_height : d.screen_width,
+    height: swapped ? d.screen_width : d.screen_height,
+    server_host: d.server_host,
+    server_port: d.server_port,
+  };
+};
+
 const selectedDevices = (primarySerial?: string): DeviceResolution[] => {
   const { devices, selectedSerials } = useStore.getState();
   const serials = devices
     .filter((d) => selectedSerials.has(d.serial) && d.status === 'online')
-    .map((d) => ({
-      serial: d.serial,
-      width: d.screen_width,
-      height: d.screen_height,
-      server_host: d.server_host,
-      server_port: d.server_port,
-    }));
+    .map(toResolution);
 
   if (!primarySerial) return serials;
-
   const idx = serials.findIndex((d) => d.serial === primarySerial);
   if (idx <= 0) return serials;
 
@@ -42,13 +50,7 @@ const adbCommands = {
     },
 
     async tapDevice(device: Device, x: number, y: number, sourceWidth: number, sourceHeight: number): Promise<CommandResult[]> {
-      const serials: DeviceResolution[] = [{
-        serial: device.serial,
-        width: device.screen_width,
-        height: device.screen_height,
-        server_host: device.server_host,
-        server_port: device.server_port,
-      }];
+      const serials: DeviceResolution[] = [toResolution(device)];
       return invoke<CommandResult[]>('tap_devices', { serials, x, y, sourceWidth, sourceHeight });
     },
 
@@ -65,56 +67,30 @@ const adbCommands = {
       x1: number, y1: number, x2: number, y2: number,
       durationMs: number, sourceWidth: number, sourceHeight: number
     ): Promise<CommandResult[]> {
-      const serials: DeviceResolution[] = [{
-        serial: device.serial,
-        width: device.screen_width,
-        height: device.screen_height,
-        server_host: device.server_host,
-        server_port: device.server_port,
-      }];
+      const serials: DeviceResolution[] = [toResolution(device)];
       return invoke<CommandResult[]>('swipe_devices', { serials, x1, y1, x2, y2, durationMs, sourceWidth, sourceHeight });
     },
 
     async sendText(text: string): Promise<CommandResult[]> {
-      const { devices, selectedSerials } = useStore.getState();
-      const serials: DeviceResolution[] = devices
-        .filter((d) => selectedSerials.has(d.serial) && d.status === 'online')
-        .map((d) => ({
-          serial: d.serial,
-          width: d.screen_width,
-          height: d.screen_height,
-          server_host: d.server_host,
-          server_port: d.server_port,
-        }));
+      const serials = selectedDevices();
       return invoke<CommandResult[]>('send_text_devices', { serials, text });
     },
 
     async keyevent(keycode: number): Promise<CommandResult[]> {
-      const { devices, selectedSerials } = useStore.getState();
-      const serials: DeviceResolution[] = devices
-        .filter((d) => selectedSerials.has(d.serial) && d.status === 'online')
-        .map((d) => ({
-          serial: d.serial,
-          width: d.screen_width,
-          height: d.screen_height,
-          server_host: d.server_host,
-          server_port: d.server_port,
-        }));
+      return invoke<CommandResult[]>('keyevent_devices', {
+        serials: selectedDevices(),
+        keycode,
+      });
+    },
+
+    async keyeventSerials(serials: DeviceResolution[], keycode: number): Promise<CommandResult[]> {
       return invoke<CommandResult[]>('keyevent_devices', { serials, keycode });
     },
 
     async setUsbFileTransfer(): Promise<CommandResult[]> {
-      const { devices, selectedSerials } = useStore.getState();
-      const serials: DeviceResolution[] = devices
-        .filter((d) => selectedSerials.has(d.serial) && d.status === 'online')
-        .map((d) => ({
-          serial: d.serial,
-          width: d.screen_width,
-          height: d.screen_height,
-          server_host: d.server_host,
-          server_port: d.server_port,
-        }));
-      return invoke<CommandResult[]>('set_usb_file_transfer_devices', { serials });
+      return invoke<CommandResult[]>('set_usb_file_transfer_devices', {
+        serials: selectedDevices(),
+      });
     },
 
     startStream(
@@ -147,21 +123,20 @@ const adbCommands = {
     },
 
     async runShell(cmd: string): Promise<CommandResult[]> {
-      const { devices, selectedSerials } = useStore.getState();
-      const serials: DeviceResolution[] = devices
-        .filter((d) => selectedSerials.has(d.serial) && d.status === 'online')
-        .map((d) => ({
-          serial: d.serial,
-          width: d.screen_width,
-          height: d.screen_height,
-          server_host: d.server_host,
-          server_port: d.server_port,
-        }));
-      return invoke<CommandResult[]>('run_shell_devices', { serials, cmd });
+      return invoke<CommandResult[]>('run_shell_devices', {
+        serials: selectedDevices(),
+        cmd,
+      });
     },
 
     async wakeUpDevices(serials: DeviceResolution[]): Promise<CommandResult[]> {
       return invoke<CommandResult[]>('wake_up_devices', { serials });
+    },
+
+    async wakeUpDevice(device: Device): Promise<CommandResult[]> {
+      return invoke<CommandResult[]>('wake_up_devices', {
+        serials: [toResolution(device)],
+      });
     },
 };
 

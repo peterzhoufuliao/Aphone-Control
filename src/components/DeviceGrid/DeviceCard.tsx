@@ -2,7 +2,7 @@ import React, { useCallback, useRef, useState, useEffect } from 'react';
 import { useStore } from '../../store';
 import { useAdbCommands } from '../../hooks/useAdbCommands';
 import { getImageLayout } from '../../utils/imageLayout';
-import { registerCanvas, unregisterCanvas } from '../../utils/canvasRegistry';
+import { registerCanvas } from '../../utils/canvasRegistry';
 import type { Device } from '../../types';
 import styles from './DeviceCard.module.css';
 
@@ -28,10 +28,9 @@ function DeviceCardInner({ device, selected }: Props) {
 
   // Register/unregister canvas for direct VideoFrame rendering
   useEffect(() => {
-    if (canvasRef.current) {
-      registerCanvas(device.serial, canvasRef.current);
-    }
-    return () => unregisterCanvas(device.serial);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    return registerCanvas(device.serial, canvas);
   }, [device.serial]);
 
   const handleSelect = useCallback(() => {

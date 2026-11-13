@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
-use ws::{run_ws_server, WsHub};
+use ws::{bind_ws_listener, run_ws_server, WsHub};
 
 // ── Server management ────────────────────────────────────────────────────────
 
@@ -929,6 +929,10 @@ pub fn run() {
     let app_state = AppState::new(servers);
 
     let ws_hub = WsHub::default();
+    // Bind before any child process can be spawned so the listening socket is
+    // never inherited by adb/scrcpy and left behind after the app exits.
+    let ws_listener = bind_ws_listener("127.0.0.1:32199".parse().unwrap())
+        .expect("failed to bind local video websocket on 127.0.0.1:32199");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -954,7 +958,7 @@ pub fn run() {
             load_config,
             refresh_devices,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let app_handle = app.handle().clone();
             let state = app.state::<AppState>();
             let servers = Arc::clone(&state.servers);
@@ -962,7 +966,16 @@ pub fn run() {
             // Start local WS server for high-frequency frames
             let hub = app.state::<WsHub>().inner().clone();
             tauri::async_runtime::spawn(async move {
-                let _ = run_ws_server(hub, "127.0.0.1:32199".parse().unwrap()).await;
+                let listener = match tokio::net::TcpListener::from_std(ws_listener) {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        eprintln!("ws listener init failed: {e}");
+                        return;
+                    }
+                };
+                if let Err(e) = run_ws_server(hub, listener).await {
+                    eprintln!("ws server stopped: {e}");
+                }
             });
 
             tauri::async_runtime::spawn(async move {

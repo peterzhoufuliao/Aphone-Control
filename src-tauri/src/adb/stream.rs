@@ -74,6 +74,7 @@ pub struct StreamTokenEntry {
     session_id: u64,
     host: String,
     port: u16,
+    opts: StreamOptions,
     clients: HashSet<String>,
 }
 
@@ -136,7 +137,7 @@ fn emit_stream_status(
     let _ = app.emit("stream-status", payload);
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct StreamOptions {
     pub max_size: u32,
     pub max_fps: u32,
@@ -188,7 +189,11 @@ pub async fn start_stream_loop(
     {
         let mut map = tokens.lock().await;
         if let Some(existing) = map.get_mut(&serial) {
-            if existing.host == host && existing.port == port && !existing.token.is_cancelled() {
+            if existing.host == host
+                && existing.port == port
+                && existing.opts == opts
+                && !existing.token.is_cancelled()
+            {
                 let inserted = existing.clients.insert(client_id.clone());
                 println!(
                     "[STREAM] reuse existing stream serial={} server={}:{} client={} inserted={} clients={}",
@@ -203,8 +208,13 @@ pub async fn start_stream_loop(
             }
             if let Some(old) = map.remove(&serial) {
                 println!(
-                    "[STREAM] replacing stream serial={} old={}:{} new={}:{}",
-                    serial, old.host, old.port, host, port
+                    "[STREAM] replacing stream serial={} old={}:{} new={}:{} opts_changed={}",
+                    serial,
+                    old.host,
+                    old.port,
+                    host,
+                    port,
+                    old.opts != opts
                 );
                 old.token.cancel();
             }
@@ -219,6 +229,7 @@ pub async fn start_stream_loop(
                 session_id,
                 host: host.clone(),
                 port,
+                opts: opts.clone(),
                 clients,
             },
         );
@@ -339,6 +350,7 @@ pub async fn start_stream_loop(
         let connected_at = std::time::Instant::now();
         let stdout = scrcpy_conn.stream;
         let local_port = scrcpy_conn.local_port;
+        let stream_meta = scrcpy_conn.stream_meta;
         let mut server_child = scrcpy_conn.server_child;
 
         if let Some(ctrl) = scrcpy_conn.control {
@@ -370,6 +382,7 @@ pub async fn start_stream_loop(
                     &app_for_task,
                     &hub,
                     &cs_for_task,
+                    stream_meta,
                 )
             }));
 
@@ -531,6 +544,24 @@ pub async fn stop_stream_loop(
     }
 }
 
+fn update_control_video_size(
+    control_sockets: &ControlSockets,
+    serial: &str,
+    width: u32,
+    height: u32,
+) {
+    if let Ok(mut sockets) = control_sockets.lock() {
+        if let Some(entry) = sockets.get_mut(serial) {
+            entry.video_width = width;
+            entry.video_height = height;
+            println!(
+                "[SCRCPY-FWD] updated control socket video size serial={} {}x{}",
+                serial, width, height
+            );
+        }
+    }
+}
+
 /// Forward raw H.264 packets from the scrcpy stream to the WebSocket hub.
 ///
 /// Raw NAL units are sent to the frontend where WebCodecs `VideoDecoder`
@@ -545,6 +576,7 @@ fn forward_h264_to_ws<R: Read + Send + 'static>(
     app: &AppHandle,
     hub: &WsHub,
     control_sockets: &ControlSockets,
+    stream_meta: bool,
 ) -> Result<(), String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -629,33 +661,57 @@ fn forward_h264_to_ws<R: Read + Send + 'static>(
             }
             dummy_consumed = true;
         }
-        if dummy_consumed && !codec_meta_consumed && buf.len() >= 12 {
-            let fourcc = parse_codec_fourcc(&buf[0..4]);
-            video_width = u32::from_be_bytes(buf[4..8].try_into().unwrap());
-            video_height = u32::from_be_bytes(buf[8..12].try_into().unwrap());
-            println!(
-                "[SCRCPY-FWD] codec meta serial={} codec={} w={} h={}",
-                serial, fourcc, video_width, video_height
-            );
-            if let Ok(mut sockets) = control_sockets.lock() {
-                if let Some(entry) = sockets.get_mut(serial) {
-                    entry.video_width = video_width;
-                    entry.video_height = video_height;
-                    println!(
-                        "[SCRCPY-FWD] updated control socket video size serial={} {}x{}",
-                        serial, video_width, video_height
-                    );
-                }
-            }
-            buf.drain(..12);
-            codec_meta_consumed = true;
-        }
-
-        if !codec_meta_consumed {
+        if !dummy_consumed {
             continue;
         }
 
+        if !codec_meta_consumed {
+            if stream_meta {
+                // scrcpy >= 4.0: only the 4-byte codec id comes first; the
+                // video size is carried by a separate 12-byte session header.
+                if buf.len() < 4 {
+                    continue;
+                }
+                let fourcc = parse_codec_fourcc(&buf[0..4]);
+                println!(
+                    "[SCRCPY-FWD] codec id serial={} codec={} (session meta)",
+                    serial, fourcc
+                );
+                buf.drain(..4);
+            } else {
+                // scrcpy <= 3.x: 12-byte codec meta (codec id + width + height).
+                if buf.len() < 12 {
+                    continue;
+                }
+                let fourcc = parse_codec_fourcc(&buf[0..4]);
+                video_width = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+                video_height = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                println!(
+                    "[SCRCPY-FWD] codec meta serial={} codec={} w={} h={}",
+                    serial, fourcc, video_width, video_height
+                );
+                update_control_video_size(control_sockets, serial, video_width, video_height);
+                buf.drain(..12);
+            }
+            codec_meta_consumed = true;
+        }
+
         while buf.len() >= 12 {
+            if stream_meta && buf[0] & 0x80 != 0 {
+                // scrcpy >= 4.0 session header: sent initially and again on
+                // every resize/rotation. It has no payload after it.
+                video_width = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+                video_height = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let client_resized = buf[3] & 1 == 1;
+                println!(
+                    "[SCRCPY-FWD] session meta serial={} w={} h={} clientResize={}",
+                    serial, video_width, video_height, client_resized
+                );
+                update_control_video_size(control_sockets, serial, video_width, video_height);
+                buf.drain(..12);
+                continue;
+            }
+
             let pts_raw = u64::from_be_bytes(buf[0..8].try_into().unwrap());
             let packet_size = u32::from_be_bytes(buf[8..12].try_into().unwrap()) as usize;
             if packet_size == 0 {
@@ -687,9 +743,21 @@ fn forward_h264_to_ws<R: Read + Send + 'static>(
                 break;
             }
 
-            let is_config = (pts_raw >> 63) & 1 == 1;
-            let is_key = (pts_raw >> 62) & 1 == 1;
-            let pts = pts_raw & 0x3FFF_FFFF_FFFF_FFFF;
+            // scrcpy >= 4.0 inserts a session flag as the MSB, so config/key
+            // flags moved down one bit and PTS occupies the lower 61 bits.
+            let (is_config, is_key, pts) = if stream_meta {
+                (
+                    (pts_raw >> 62) & 1 == 1,
+                    (pts_raw >> 61) & 1 == 1,
+                    pts_raw & 0x1FFF_FFFF_FFFF_FFFF,
+                )
+            } else {
+                (
+                    (pts_raw >> 63) & 1 == 1,
+                    (pts_raw >> 62) & 1 == 1,
+                    pts_raw & 0x3FFF_FFFF_FFFF_FFFF,
+                )
+            };
 
             let nal_data = &buf[12..12 + packet_size];
 

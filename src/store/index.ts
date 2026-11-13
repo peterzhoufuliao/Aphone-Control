@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { AdbServer, Device } from '../types';
 
-const PAGE_SIZE = 10;
+const PAGE_SIZE = 200;
 
 interface AppStore {
   // Servers
@@ -21,6 +21,10 @@ interface AppStore {
   toggleSelect: (serial: string) => void;
   selectAll: () => void;
   clearSelection: () => void;
+
+  // Enlarged preview
+  focusedSerial: string | null;
+  setFocusedSerial: (serial: string | null) => void;
 
   // Stream status (scrcpy)
   streamHeartbeats: Record<string, number>;
@@ -92,6 +96,9 @@ export const useStore = create<AppStore>((set) => ({
       ),
     })),
   clearSelection: () => set({ selectedSerials: new Set() }),
+
+  focusedSerial: null,
+  setFocusedSerial: (serial) => set({ focusedSerial: serial }),
 
   streamHeartbeats: {},
   setStreamHeartbeat: (serial, bytes) =>

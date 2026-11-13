@@ -1,153 +1,108 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { useStore } from '../../store';
 import { useAdbCommands } from '../../hooks/useAdbCommands';
-import { DeviceCard } from './DeviceCard';
+import { DeviceThumb } from './DeviceThumb';
+import { DeviceFocusOverlay } from './DeviceFocusOverlay';
 import styles from './DeviceGrid.module.css';
+import type { Device } from '../../types';
 
-const SCREEN_ASPECT = 9 / 20; // typical phone width:height
-const SCREEN_BASE_HEIGHT = 356;
-const FIXED_HEADER_HEIGHT = 33;
-const FIXED_FOOTER_HEIGHT = 30;
-const GRID_GAP = 10;
-const GRID_PADDING = 12;
-const GRID_FIT_SAFETY = 8;
-const OVERVIEW_FIT_SAFETY = 14;
+const SCREEN_ASPECT = 9 / 20;
+const THUMB_GAP = 4;
+const THUMB_PADDING = 8;
+const THUMB_FIT_SAFETY = 2;
+const MIN_THUMB_WIDTH = 14;
+// Upper bound on a single thumbnail. Without this, a page with only a few
+// devices stretches one thumbnail to almost the full window height.
+const MAX_THUMB_WIDTH = 120;
 const PREFETCH_PAGE_RADIUS = 1;
+const PREFETCH_MAX_PAGE_SIZE = 50;
 const STREAM_START_BATCH_SIZE = 8;
-const STREAM_START_BATCH_GAP_MS = 25;
-const BACKGROUND_STREAM_DELAY_MS = 600;
-const NATURAL_LAYOUT_MIN_SCALE_RATIO = 0.82;
+const STREAM_START_BATCH_GAP_MS = 30;
+const BACKGROUND_STREAM_DELAY_MS = 800;
+const WAKE_BATCH_SIZE = 24;
+const WAKE_BATCH_GAP_MS = 300;
+
+const THUMB_STREAM_OPTIONS = { max_size: 220, max_fps: 2, bit_rate: 220_000 };
+
+interface StreamOptions {
+  max_size: number;
+  max_fps: number;
+  bit_rate: number;
+}
 
 function deviceStreamKey(d: { serial: string; server_host: string; server_port: number }) {
   return `${d.server_host}:${d.server_port}:${d.serial}`;
 }
 
-function streamOptionsFor(count: number, overviewMode: boolean, fps: number) {
-  if (overviewMode || count > 20) {
-    return {
-      max_size: 480,
-      max_fps: Math.max(3, Math.min(fps, 5)),
-      bit_rate: 900_000,
-    };
-  }
-  if (count > 12) {
-    return {
-      max_size: 540,
-      max_fps: Math.max(3, Math.min(fps, 8)),
-      bit_rate: 1_400_000,
-    };
-  }
-  return { max_size: 720, max_fps: fps, bit_rate: 4_000_000 };
+function optionsKey(options: StreamOptions) {
+  return `${options.max_size}:${options.max_fps}:${options.bit_rate}`;
 }
 
-function useCardLayout(
+function useThumbLayout(
   containerRef: React.RefObject<HTMLDivElement | null>,
   count: number,
-  overviewMode: boolean,
 ) {
-  const [scale, setScale] = useState(1);
-  const [columns, setColumns] = useState(1);
+  const [layout, setLayout] = useState({ width: 32, height: 71, columns: 1 });
 
-  const calcScale = useCallback(() => {
-    if (count === 0 || !containerRef.current) {
-      setScale(1);
-      setColumns(1);
-      return;
-    }
+  const calcLayout = useCallback(() => {
+    if (count === 0 || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-    const availW = rect.width - GRID_PADDING * 2 - GRID_FIT_SAFETY;
-    const availH =
-      rect.height
-      - GRID_PADDING * 2
-      - GRID_FIT_SAFETY
-      - (overviewMode ? OVERVIEW_FIT_SAFETY : 0);
+    const availW = rect.width - THUMB_PADDING * 2 - THUMB_FIT_SAFETY;
+    const availH = rect.height - THUMB_PADDING * 2 - THUMB_FIT_SAFETY;
     if (availW <= 0 || availH <= 0) return;
 
-    let maxScale = 0;
-    const candidates: Array<{
-      cols: number;
-      rows: number;
-      scale: number;
-      widthUse: number;
-      heightUse: number;
-      areaUse: number;
-      lastRowFill: number;
-    }> = [];
-
-    for (let cols = 1; cols <= count; cols++) {
-      const rows = Math.ceil(count / cols);
-      const maxCardW = (availW - GRID_GAP * (cols - 1)) / cols;
-      const maxCardH = (availH - GRID_GAP * (rows - 1)) / rows;
-      // Screen height limited by card width (via aspect ratio)
-      const maxScreenFromW = maxCardW / SCREEN_ASPECT;
-      // Screen height limited by card height (minus fixed header/footer)
-      const maxScreenFromH = maxCardH - FIXED_HEADER_HEIGHT - FIXED_FOOTER_HEIGHT;
-      const screenH = Math.min(maxScreenFromW, maxScreenFromH);
-      if (screenH <= 0) continue;
-      const s = screenH / SCREEN_BASE_HEIGHT;
-      const cardW = screenH * SCREEN_ASPECT;
-      const cardH = FIXED_HEADER_HEIGHT + screenH + FIXED_FOOTER_HEIGHT;
-      const usedW = cardW * cols + GRID_GAP * (cols - 1);
-      const usedH = cardH * rows + GRID_GAP * (rows - 1);
-      const widthUse = Math.min(1, usedW / availW);
-      const heightUse = Math.min(1, usedH / availH);
-      const lastRow = count % cols || cols;
-      maxScale = Math.max(maxScale, s);
-      candidates.push({
-        cols,
-        rows,
-        scale: s,
-        widthUse,
-        heightUse,
-        areaUse: widthUse * heightUse,
-        lastRowFill: lastRow / cols,
-      });
+    let best = { width: 0, height: 0, columns: 1 };
+    for (let columns = 1; columns <= count; columns++) {
+      const rows = Math.ceil(count / columns);
+      const cellW = (availW - THUMB_GAP * (columns - 1)) / columns;
+      const cellH = (availH - THUMB_GAP * (rows - 1)) / rows;
+      if (cellW <= 0 || cellH <= 0) continue;
+      const width = Math.min(cellW, cellH * SCREEN_ASPECT, MAX_THUMB_WIDTH);
+      if (width >= best.width) {
+        best = { width, height: width / SCREEN_ASPECT, columns };
+      }
     }
 
-    const minNaturalScale = maxScale * NATURAL_LAYOUT_MIN_SCALE_RATIO;
-    const best = candidates
-      .filter((c) => c.scale >= minNaturalScale)
-      .sort((a, b) => {
-        const score = (c: typeof a) => {
-          const sparsePenalty = c.lastRowFill < 0.6 ? (0.6 - c.lastRowFill) * 3 : 0;
-          return (
-            c.areaUse * 4
-            + c.widthUse * 0.7
-            + c.heightUse * 0.7
-            + c.lastRowFill * 0.6
-            + (c.scale / maxScale) * 1.2
-            - sparsePenalty
-          );
-        };
-        return score(b) - score(a);
-      })[0] ?? candidates[0];
+    if (best.width < MIN_THUMB_WIDTH) {
+      const width = MIN_THUMB_WIDTH;
+      best = {
+        width,
+        height: width / SCREEN_ASPECT,
+        columns: Math.max(1, Math.floor((availW + THUMB_GAP) / (width + THUMB_GAP))),
+      };
+    }
 
-    setScale(Math.max(best?.scale ?? 1, 0.1));
-    setColumns(best?.cols ?? 1);
-  }, [count, containerRef, overviewMode]);
+    setLayout({
+      width: Math.floor(best.width),
+      height: Math.floor(best.height),
+      columns: best.columns,
+    });
+  }, [count, containerRef]);
 
   useEffect(() => {
-    calcScale();
-    const ro = new ResizeObserver(calcScale);
-    if (containerRef.current) ro.observe(containerRef.current);
-    return () => ro.disconnect();
-  }, [calcScale, containerRef]);
+    calcLayout();
+    const observer = new ResizeObserver(calcLayout);
+    if (containerRef.current) observer.observe(containerRef.current);
+    return () => observer.disconnect();
+  }, [calcLayout, containerRef]);
 
-  return { scale, columns };
+  return layout;
 }
 
 export function DeviceGrid() {
   const devices = useStore((s) => s.devices);
   const disabledSerials = useStore((s) => s.disabledSerials);
   const selectedSerials = useStore((s) => s.selectedSerials);
+  const toggleSelect = useStore((s) => s.toggleSelect);
   const page = useStore((s) => s.page);
   const pageSize = useStore((s) => s.pageSize);
   const setPage = useStore((s) => s.setPage);
   const fps = useStore((s) => s.fps);
   const overviewMode = useStore((s) => s.overviewMode);
   const setOverviewMode = useStore((s) => s.setOverviewMode);
-
   const setPageSize = useStore((s) => s.setPageSize);
+  const focusedSerial = useStore((s) => s.focusedSerial);
+  const setFocusedSerial = useStore((s) => s.setFocusedSerial);
   const cmds = useAdbCommands();
 
   const enabledDevices = devices.filter((d) => !disabledSerials.has(d.serial));
@@ -157,20 +112,41 @@ export function DeviceGrid() {
     : enabledDevices.slice(page * pageSize, (page + 1) * pageSize);
 
   const gridRef = useRef<HTMLDivElement>(null);
-  const scaleCount = overviewMode ? enabledDevices.length : pageDevices.length;
-  const { scale, columns } = useCardLayout(gridRef, scaleCount, overviewMode);
-  const enabledOnlineDevices = enabledDevices.filter((d) => d.status === 'online');
-  const currentOnlineDevices = pageDevices.filter((d) => d.status === 'online');
-  const activeStreamCount = overviewMode
-    ? enabledOnlineDevices.length
-    : currentOnlineDevices.length;
-  const streamOptions = useMemo(
-    () => streamOptionsFor(activeStreamCount, overviewMode, fps),
-    [activeStreamCount, overviewMode, fps]
-  );
+  const { width, height, columns } = useThumbLayout(gridRef, pageDevices.length);
 
-  // Track streams that have actually been started and kept warm.
+  const focusOptions = useMemo<StreamOptions>(() => ({
+    max_size: 720,
+    max_fps: Math.max(5, Math.min(fps, 30)),
+    bit_rate: 4_000_000,
+  }), [fps]);
+
   const warmedStreamsRef = useRef<Map<string, string>>(new Map());
+
+  const handleOpen = useCallback((serial: string) => {
+    setFocusedSerial(serial);
+  }, [setFocusedSerial]);
+
+  const handleToggleSelect = useCallback((serial: string) => {
+    toggleSelect(serial);
+  }, [toggleSelect]);
+
+  const handleCloseFocus = useCallback(() => setFocusedSerial(null), [setFocusedSerial]);
+
+  useEffect(() => {
+    gridRef.current?.scrollTo({ top: 0 });
+  }, [page, overviewMode]);
+
+  const focusedDevice = focusedSerial
+    ? devices.find((d) => d.serial === focusedSerial)
+    : undefined;
+
+  useEffect(() => {
+    if (!focusedSerial) return;
+    const device = devices.find((d) => d.serial === focusedSerial);
+    if (!device || device.status !== 'online' || disabledSerials.has(focusedSerial)) {
+      setFocusedSerial(null);
+    }
+  }, [focusedSerial, devices, disabledSerials, setFocusedSerial]);
 
   useEffect(() => {
     return () => {
@@ -183,92 +159,111 @@ export function DeviceGrid() {
   }, [cmds]);
 
   useEffect(() => {
-    const currentStreamKeySet = new Set(currentOnlineDevices.map(deviceStreamKey));
-    const prefetchDevices = overviewMode
-      ? []
-      : enabledDevices
+    const pageOnline = pageDevices.filter((d) => d.status === 'online');
+    const pageKeys = new Set(pageOnline.map(deviceStreamKey));
+
+    const prefetchDevices = !overviewMode && pageSize <= PREFETCH_MAX_PAGE_SIZE
+      ? enabledDevices
           .slice(
             Math.max(0, (page - PREFETCH_PAGE_RADIUS) * pageSize),
             Math.min(enabledDevices.length, (page + PREFETCH_PAGE_RADIUS + 1) * pageSize),
           )
-          .filter((d) => d.status === 'online' && !currentStreamKeySet.has(deviceStreamKey(d)));
-    const backgroundDevices = prefetchDevices;
-    const targetDevices = [...currentOnlineDevices, ...backgroundDevices];
-    const currentStreamKeys = new Set(targetDevices.map(deviceStreamKey));
+          .filter((d) => d.status === 'online' && !pageKeys.has(deviceStreamKey(d)))
+      : [];
+
+    const targetDevices: Device[] = [...pageOnline, ...prefetchDevices];
+    if (focusedSerial) {
+      const focused = enabledDevices.find(
+        (d) => d.serial === focusedSerial && d.status === 'online',
+      );
+      if (focused && !targetDevices.some((d) => d.serial === focused.serial)) {
+        targetDevices.push(focused);
+      }
+    }
+
+    const targetKeys = new Set(targetDevices.map(deviceStreamKey));
     const warmed = warmedStreamsRef.current;
     let cancelled = false;
     const startTimers: number[] = [];
+    const wakeTimers: number[] = [];
 
-    // Stop streams only when the device is no longer eligible. Pagination
-    // should not tear down scrcpy; it only changes the WS subscription.
+    // Stop streams only when the device is no longer eligible. Pagination and
+    // focus changes should only restart/reuse streams, never tear down the app.
     for (const [key, serial] of Array.from(warmed)) {
-      if (!currentStreamKeys.has(key)) {
+      if (!targetKeys.has(key)) {
         const [serverHost, serverPort] = key.split(':');
         cmds.stopStream(serial, serverHost, Number(serverPort)).catch(() => {});
         warmed.delete(key);
       }
     }
 
-    const startDevice = (d: typeof targetDevices[number]) => {
+    const optionsFor = (d: Device) =>
+      d.serial === focusedSerial ? focusOptions : THUMB_STREAM_OPTIONS;
+    const signatureFor = (d: Device) => optionsKey(optionsFor(d));
+    const needsStart = (d: Device) => warmed.get(deviceStreamKey(d)) !== signatureFor(d);
+
+    const startDevice = (d: Device) => {
       const key = deviceStreamKey(d);
-      if (warmedStreamsRef.current.has(key)) return;
-      warmedStreamsRef.current.set(key, d.serial);
-      cmds.startStream(d.serial, d.server_host, d.server_port, streamOptions).catch(() => {
-        warmedStreamsRef.current.delete(key);
+      const signature = signatureFor(d);
+      if (warmed.get(key) === signature) return;
+      warmed.set(key, signature);
+      cmds.startStream(d.serial, d.server_host, d.server_port, optionsFor(d)).catch(() => {
+        if (warmed.get(key) === signature) warmed.delete(key);
       });
     };
 
-    const newCurrentDevices = currentOnlineDevices.filter((d) => !warmed.has(deviceStreamKey(d)));
-    const newBackgroundDevices = backgroundDevices.filter((d) => !warmed.has(deviceStreamKey(d)));
+    const pageNew = targetDevices.filter(
+      (d) => (pageKeys.has(deviceStreamKey(d)) || d.serial === focusedSerial) && needsStart(d),
+    );
+    const backgroundNew = targetDevices.filter(
+      (d) => !pageKeys.has(deviceStreamKey(d)) && d.serial !== focusedSerial && needsStart(d),
+    );
 
-    const scheduleStarts = (
-      devicesToStart: typeof targetDevices,
-      initialDelay: number,
-    ) => {
-      devicesToStart.forEach((d, index) => {
+    const scheduleStarts = (list: Device[], initialDelay: number) => {
+      list.forEach((device, index) => {
         const batch = Math.floor(index / STREAM_START_BATCH_SIZE);
         const timer = window.setTimeout(() => {
-          if (!cancelled) startDevice(d);
+          if (!cancelled) startDevice(device);
         }, initialDelay + batch * STREAM_START_BATCH_GAP_MS);
         startTimers.push(timer);
       });
     };
 
-    // Start visible streams first. Adjacent-page prefetch is delayed and
-    // batched so a large device list does not stampede the ADB server.
-    scheduleStarts(newCurrentDevices, 0);
-    scheduleStarts(newBackgroundDevices, BACKGROUND_STREAM_DELAY_MS);
+    scheduleStarts(pageNew, 0);
+    scheduleStarts(backgroundNew, BACKGROUND_STREAM_DELAY_MS);
 
-    // Auto wake after stream startup has had a chance to claim ADB capacity.
-    const wakeTimer = window.setTimeout(() => {
-      if (cancelled || newCurrentDevices.length === 0) return;
-      cmds.wakeUpDevices(
-        newCurrentDevices.map((d) => ({
-          serial: d.serial,
-          width: d.screen_width,
-          height: d.screen_height,
-          server_host: d.server_host,
-          server_port: d.server_port,
-        }))
-      ).catch(() => {});
-    }, 1200);
+    // Wake in small batches so a large page does not stampede the ADB server.
+    for (let index = 0; index < pageNew.length; index += WAKE_BATCH_SIZE) {
+      const batch = pageNew.slice(index, index + WAKE_BATCH_SIZE);
+      const timer = window.setTimeout(() => {
+        if (cancelled) return;
+        cmds.wakeUpDevices(
+          batch.map((d) => ({
+            serial: d.serial,
+            width: d.screen_width,
+            height: d.screen_height,
+            server_host: d.server_host,
+            server_port: d.server_port,
+          })),
+        ).catch(() => {});
+      }, 1500 + Math.floor(index / WAKE_BATCH_SIZE) * WAKE_BATCH_GAP_MS);
+      wakeTimers.push(timer);
+    }
 
     return () => {
       cancelled = true;
       for (const timer of startTimers) window.clearTimeout(timer);
-      window.clearTimeout(wakeTimer);
+      for (const timer of wakeTimers) window.clearTimeout(timer);
     };
   }, [
     page,
     overviewMode,
-    enabledDevices.map((d) => `${deviceStreamKey(d)}:${d.status}`).join(','),
-    fps,
+    focusedSerial,
+    focusOptions,
     pageSize,
-    streamOptions.max_size,
-    streamOptions.max_fps,
-    streamOptions.bit_rate,
+    enabledDevices.map((d) => `${deviceStreamKey(d)}:${d.status}`).join(','),
+    pageDevices.map(deviceStreamKey).join(','),
     cmds,
-    currentOnlineDevices.map(deviceStreamKey).join(','),
   ]);
 
   if (devices.length === 0) {
@@ -281,32 +276,24 @@ export function DeviceGrid() {
     );
   }
 
-  const screenH = SCREEN_BASE_HEIGHT * scale;
-  const cardW = Math.floor(screenH * SCREEN_ASPECT);
-  const cardTotalH = FIXED_HEADER_HEIGHT + screenH + FIXED_FOOTER_HEIGHT;
-
   const gridStyle = {
-    '--card-width': `${cardW}px`,
-    '--card-height': `${screenH}px`,
-    '--card-total-height': `${cardTotalH}px`,
-    '--grid-columns': columns,
-    fontSize: `${scale * 100}%`,
+    '--thumb-width': `${width}px`,
+    '--thumb-height': `${height}px`,
+    '--thumb-columns': columns,
   } as React.CSSProperties;
 
   return (
     <div className={styles.wrapper}>
-      <div
-        ref={gridRef}
-        className={`${styles.grid} ${overviewMode ? styles.gridOverview : ''}`}
-        style={gridStyle}
-      >
+      <div ref={gridRef} className={styles.gridThumbs} style={gridStyle}>
         {pageDevices.map((device) => (
-          <div key={device.serial}>
-            <DeviceCard
-              device={device}
-              selected={selectedSerials.has(device.serial)}
-            />
-          </div>
+          <DeviceThumb
+            key={device.serial}
+            device={device}
+            selected={selectedSerials.has(device.serial)}
+            showLabel={width >= 44}
+            onOpen={handleOpen}
+            onToggleSelect={handleToggleSelect}
+          />
         ))}
       </div>
       {devices.length > 0 && (
@@ -357,6 +344,9 @@ export function DeviceGrid() {
             {overviewMode ? '⊟' : '⊞'}
           </button>
         </div>
+      )}
+      {focusedDevice && (
+        <DeviceFocusOverlay device={focusedDevice} onClose={handleCloseFocus} />
       )}
     </div>
   );

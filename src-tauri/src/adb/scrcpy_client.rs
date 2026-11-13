@@ -28,7 +28,13 @@ pub(crate) fn build_start_argv(
     scid: u32,
     opts: &StreamOptions,
 ) -> Vec<String> {
-    vec![
+    // scrcpy 4.0 renamed `send_codec_meta` to `send_stream_meta` and changed
+    // the video stream layout (a 4-byte codec id followed by a 12-byte
+    // session header instead of a 12-byte codec meta block). Emit the option
+    // matching the server version so it is not silently ignored.
+    let server_uses_stream_meta = scrcpy_major_version(ver) >= 4;
+
+    let mut argv = vec![
         format!("CLASSPATH={remote_path}"),
         "app_process".into(),
         "/".into(),
@@ -45,10 +51,23 @@ pub(crate) fn build_start_argv(
         format!("video_bit_rate={}", opts.bit_rate),
         "video_codec_options=i-frame-interval=1".into(),
         "send_device_meta=false".into(),
-        "send_codec_meta=true".into(),
         "send_dummy_byte=true".into(),
         "send_frame_meta=true".into(),
-    ]
+    ];
+    if server_uses_stream_meta {
+        argv.push("send_stream_meta=true".into());
+    } else {
+        argv.push("send_codec_meta=true".into());
+    }
+    argv
+}
+
+/// Parse the major component of an scrcpy version string like `5.0.1`.
+pub(crate) fn scrcpy_major_version(ver: &str) -> u32 {
+    ver.split('.')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Single-string form, kept only for tests. Production code uses
@@ -204,6 +223,9 @@ pub struct ScrcpyConnection {
     pub control: Option<TcpStream>,
     pub server_child: std::process::Child,
     pub scid: u32,
+    /// scrcpy >= 4.0 sends a 4-byte codec id followed by a 12-byte session
+    /// header before the media packets, and uses different flag bits.
+    pub stream_meta: bool,
 }
 
 fn run_adb(host: &str, port: u16, args: &[String]) -> Result<std::process::Output, String> {
@@ -313,6 +335,7 @@ pub fn start_scrcpy_and_connect(
     // serialized cost to large pages.
     let runtime = scrcpy_runtime_info()?;
     let ver = runtime.version;
+    let stream_meta = scrcpy_major_version(&ver) >= 4;
 
     // 1) Push server to device only if not already present (saves ~1s).
     let remote_path = "/data/local/tmp/scrcpy-server.jar";
@@ -558,6 +581,7 @@ pub fn start_scrcpy_and_connect(
         control,
         server_child,
         scid,
+        stream_meta,
     })
 }
 
@@ -615,6 +639,28 @@ mod tests {
         assert!(cmd.contains("audio=false"));
         assert!(cmd.contains("control=false"));
         assert!(cmd.contains("send_frame_meta=true"));
+    }
+
+    #[test]
+    fn build_start_cmd_uses_codec_meta_before_v4() {
+        let cmd = build_start_cmd("/x.jar", "3.2", 1, &StreamOptions::default());
+        assert!(cmd.contains("send_codec_meta=true"), "cmd={cmd}");
+        assert!(!cmd.contains("send_stream_meta=true"), "cmd={cmd}");
+    }
+
+    #[test]
+    fn build_start_cmd_uses_stream_meta_from_v4() {
+        let cmd = build_start_cmd("/x.jar", "5.0.1", 1, &StreamOptions::default());
+        assert!(cmd.contains("send_stream_meta=true"), "cmd={cmd}");
+        assert!(!cmd.contains("send_codec_meta=true"), "cmd={cmd}");
+    }
+
+    #[test]
+    fn scrcpy_major_version_parses_prefix() {
+        assert_eq!(scrcpy_major_version("5.0.1"), 5);
+        assert_eq!(scrcpy_major_version("4.0"), 4);
+        assert_eq!(scrcpy_major_version("3.2"), 3);
+        assert_eq!(scrcpy_major_version("unknown"), 0);
     }
 
     #[test]

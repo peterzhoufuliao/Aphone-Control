@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useStore } from '../store';
-import { getCanvas } from '../utils/canvasRegistry';
+import { getCanvases } from '../utils/canvasRegistry';
 import {
   parseSPSCodecString,
   buildAvcC,
@@ -12,19 +12,34 @@ export const WS_URL = 'ws://127.0.0.1:32199';
 const MAX_RECONNECT_DELAY_MS = 5000;
 const BASE_RECONNECT_DELAY_MS = 200;
 
+function isDecoderClosed(decoder: VideoDecoder): boolean {
+  return decoder.state === 'closed';
+}
+
 function deviceStreamSource(d: { serial: string; server_host: string; server_port: number }) {
   return `${d.server_host}:${d.server_port}:${d.serial}`;
+}
+
+interface PendingConfig {
+  frame: ParsedV3Frame;
+  sps: Uint8Array[];
+  pps: Uint8Array[];
 }
 
 interface DecoderState {
   decoder: VideoDecoder;
   configured: boolean;
-  ctx: CanvasRenderingContext2D | null;
+  configuring: boolean;
   lastWidth: number;
   lastHeight: number;
+  lastFrameWidth: number;
+  lastFrameHeight: number;
   lastConfig: VideoDecoderConfig | null;
+  lastConfigKey: string | null;
+  pendingConfig: PendingConfig | null;
   waitingForKeyframe: boolean;
   pendingFrame: VideoFrame | null;
+  pendingKeyChunk: EncodedVideoChunk | null;
   lastSeq: bigint | null;
 }
 
@@ -73,6 +88,7 @@ export function useStream() {
   const page = useStore((s) => s.page);
   const pageSize = useStore((s) => s.pageSize);
   const overviewMode = useStore((s) => s.overviewMode);
+  const focusedSerial = useStore((s) => s.focusedSerial);
 
   const desired = useMemo(() => {
     const enabled = devices.filter(
@@ -81,8 +97,16 @@ export function useStream() {
     const visible = overviewMode
       ? enabled
       : enabled.slice(page * pageSize, (page + 1) * pageSize);
-    return new Set(visible.map((d) => d.serial));
-  }, [devices, disabledSerials, page, pageSize, overviewMode]);
+    const serials = new Set(visible.map((d) => d.serial));
+    if (
+      focusedSerial
+      && !disabledSerials.has(focusedSerial)
+      && devices.some((d) => d.serial === focusedSerial && d.status === 'online')
+    ) {
+      serials.add(focusedSerial);
+    }
+    return serials;
+  }, [devices, disabledSerials, page, pageSize, overviewMode, focusedSerial]);
 
   const desiredRef = useRef<Set<string>>(desired);
   const sourceBySerialRef = useRef<Map<string, string>>(new Map());
@@ -149,15 +173,14 @@ export function useStream() {
         if (!frame) continue;
         state.pendingFrame = null;
 
-        const canvas = getCanvas(serial);
-        if (canvas) {
+        const canvases = getCanvases(serial);
+        for (const canvas of canvases) {
           if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
             canvas.width = frame.displayWidth;
             canvas.height = frame.displayHeight;
-            state.ctx = canvas.getContext('2d');
           }
-          if (!state.ctx) state.ctx = canvas.getContext('2d');
-          if (state.ctx) state.ctx.drawImage(frame, 0, 0);
+          const ctx = canvas.getContext('2d');
+          if (ctx) ctx.drawImage(frame, 0, 0);
         }
         const frameMissing = !useStore.getState().streamFrames[serial];
         if (
@@ -196,9 +219,10 @@ export function useStream() {
       });
 
       state = {
-        decoder, configured: false, ctx: null,
-        lastWidth: 0, lastHeight: 0, lastConfig: null,
-        waitingForKeyframe: false, pendingFrame: null, lastSeq: null,
+        decoder, configured: false, configuring: false,
+        lastWidth: 0, lastHeight: 0, lastFrameWidth: 0, lastFrameHeight: 0,
+        lastConfig: null, lastConfigKey: null, pendingConfig: null,
+        waitingForKeyframe: false, pendingFrame: null, pendingKeyChunk: null, lastSeq: null,
       };
       decoders.set(serial, state);
       return state;
@@ -206,6 +230,7 @@ export function useStream() {
 
     function closeDecoderState(state: DecoderState) {
       if (state.pendingFrame) { state.pendingFrame.close(); state.pendingFrame = null; }
+      state.pendingKeyChunk = null;
       if (state.decoder.state !== 'closed') {
         try { state.decoder.close(); } catch { /* noop */ }
       }
@@ -218,22 +243,50 @@ export function useStream() {
       decoders.delete(serial);
     }
 
-    function configureDecoder(
+    function configKeyFor(
+      codecString: string,
+      frame: ParsedV3Frame,
+      sps: Uint8Array[],
+      pps: Uint8Array[],
+    ): string {
+      const spsKey = sps.map((a) => Array.from(a).join(',')).join(';');
+      const ppsKey = pps.map((a) => Array.from(a).join(',')).join(';');
+      return `${codecString}|${frame.width}x${frame.height}|${spsKey}|${ppsKey}`;
+    }
+
+    async function configureDecoder(
       state: DecoderState,
       frame: ParsedV3Frame,
       sps: Uint8Array[],
       pps: Uint8Array[],
-    ): boolean {
-      const codecString = parseSPSCodecString(sps[0]);
-      const description = buildAvcC(sps, pps);
-      const modes: NonNullable<VideoDecoderConfig['hardwareAcceleration']>[] = [
-        'prefer-hardware',
-        'no-preference',
-        'prefer-software',
-      ];
+    ): Promise<void> {
+      if (isDecoderClosed(state.decoder)) return;
+      if (frame.width <= 0 || frame.height <= 0) return;
 
-      for (const hardwareAcceleration of modes) {
-        try {
+      const codecString = parseSPSCodecString(sps[0]);
+      const configKey = configKeyFor(codecString, frame, sps, pps);
+      if (state.configured && state.lastConfigKey === configKey) return;
+
+      // A rotation can deliver a new config while the previous configure()
+      // is still awaiting isConfigSupported(). Keep only the latest one
+      // instead of dropping it, otherwise the decoder stays at the old size.
+      if (state.configuring) {
+        state.pendingConfig = { frame, sps, pps };
+        return;
+      }
+
+      state.configuring = true;
+      state.configured = false;
+      state.pendingKeyChunk = null;
+      try {
+        const description = buildAvcC(sps, pps);
+        const modes: NonNullable<VideoDecoderConfig['hardwareAcceleration']>[] = [
+          'no-preference',
+          'prefer-software',
+          'prefer-hardware',
+        ];
+
+        for (const hardwareAcceleration of modes) {
           const config: VideoDecoderConfig = {
             codec: codecString,
             codedWidth: frame.width,
@@ -241,19 +294,58 @@ export function useStream() {
             description,
             hardwareAcceleration,
           };
-          state.decoder.configure(config);
+
+          try {
+            const support = await VideoDecoder.isConfigSupported(config);
+            if (!support.supported) continue;
+          } catch (e) {
+            console.warn(
+              `[WebCodecs] config check failed serial=${frame.serial} acceleration=${hardwareAcceleration}:`,
+              e,
+            );
+            continue;
+          }
+
+          if (isDecoderClosed(state.decoder)) return;
+          try {
+            state.decoder.configure(config);
+          } catch (e) {
+            console.warn(
+              `[WebCodecs] configure failed serial=${frame.serial} acceleration=${hardwareAcceleration}:`,
+              e,
+            );
+            continue;
+          }
+
           state.configured = true;
           state.lastConfig = config;
+          state.lastConfigKey = configKey;
           state.waitingForKeyframe = false;
-          return true;
-        } catch (e) {
-          console.warn(
-            `[WebCodecs] configure failed serial=${frame.serial} acceleration=${hardwareAcceleration}:`,
-            e,
-          );
+          const pendingKey = state.pendingKeyChunk;
+          state.pendingKeyChunk = null;
+          if (pendingKey) {
+            try {
+              state.decoder.decode(pendingKey);
+            } catch (e) {
+              console.error(`[WebCodecs] pending keyframe decode failed serial=${frame.serial}:`, e);
+            }
+          }
+          return;
+        }
+
+        console.warn(
+          `[WebCodecs] no supported config serial=${frame.serial} codec=${codecString} ${frame.width}x${frame.height}`,
+        );
+      } catch (e) {
+        console.error(`[WebCodecs] configure failed serial=${frame.serial}:`, e);
+      } finally {
+        state.configuring = false;
+        const pending = state.pendingConfig;
+        state.pendingConfig = null;
+        if (pending) {
+          void configureDecoder(state, pending.frame, pending.sps, pending.pps);
         }
       }
-      return false;
     }
 
     function handleFrame(frame: ParsedV3Frame) {
@@ -273,30 +365,54 @@ export function useStream() {
         }
       }
 
+      const hasDimensions = frame.width > 0 && frame.height > 0;
+      const dimensionsChanged =
+        hasDimensions
+        && (state.lastFrameWidth !== frame.width || state.lastFrameHeight !== frame.height);
+      if (hasDimensions) {
+        state.lastFrameWidth = frame.width;
+        state.lastFrameHeight = frame.height;
+      }
+
       if (frame.packetType === 0) {
         const { sps, pps } = extractSPSPPS(frame.nalData);
         if (sps.length === 0) return;
-        try {
-          configureDecoder(state, frame, sps, pps);
-        } catch (e) {
-          console.error(`[WebCodecs] configure failed serial=${frame.serial}:`, e);
-          resetDecoder(frame.serial);
-        }
+        void configureDecoder(state, frame, sps, pps);
         return;
       }
 
-      if (frame.packetType === 1 && !state.configured) {
+      if (frame.packetType === 1 && (!state.configured || dimensionsChanged)) {
         const { sps, pps } = extractSPSPPS(frame.nalData);
         if (sps.length > 0) {
-          try {
-            configureDecoder(state, frame, sps, pps);
-          } catch {
-            resetDecoder(frame.serial);
-          }
+          void configureDecoder(state, frame, sps, pps);
+        } else if (dimensionsChanged) {
+          state.configured = false;
+          state.waitingForKeyframe = true;
         }
       }
 
-      if (!state.configured) return;
+      // A delta frame cannot be decoded with a decoder configured for the
+      // previous resolution. Wait for a keyframe/config that carries new SPS/PPS.
+      if (frame.packetType === 2 && dimensionsChanged) {
+        state.configured = false;
+        state.waitingForKeyframe = true;
+        return;
+      }
+
+      if (!state.configured) {
+        if (frame.packetType === 1) {
+          try {
+            state.pendingKeyChunk = new EncodedVideoChunk({
+              type: 'key',
+              timestamp: Number(frame.pts),
+              data: annexBToAvc(frame.nalData),
+            });
+          } catch {
+            // ignore; the next keyframe will be retried after configuration.
+          }
+        }
+        return;
+      }
 
       if (state.waitingForKeyframe) {
         if (frame.packetType !== 1) return;

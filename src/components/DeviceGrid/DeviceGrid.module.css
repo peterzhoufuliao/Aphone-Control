@@ -4,23 +4,18 @@
   flex-direction: column;
   overflow: hidden;
 }
-.grid {
+.gridThumbs {
   flex: 1;
   display: grid;
-  grid-template-columns: repeat(var(--grid-columns), var(--card-width));
-  grid-auto-rows: var(--card-total-height);
-  gap: 10px;
-  padding: 12px;
-  align-content: flex-start;
-  justify-content: center;
+  grid-template-columns: repeat(var(--thumb-columns), var(--thumb-width));
+  grid-auto-rows: var(--thumb-height);
+  gap: 4px;
+  padding: 8px;
+  align-content: start;
+  justify-content: start;
   overflow-y: auto;
   min-height: 0;
   overscroll-behavior: contain;
-}
-.gridOverview {
-  overflow: hidden;
-  align-content: center;
-  justify-content: center;
 }
 .empty {
   flex: 1;
