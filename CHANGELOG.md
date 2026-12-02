@@ -1,5 +1,16 @@
 # 开发进度记录
 
+## 版本 v0.3.0
+
+### 文档与工程
+
+- ✅ 重写 `README.md`：按当前代码更新功能列表、技术栈、项目结构、架构说明与「当前实现说明」，移除已废弃的 PNG→JPEG 截屏方案描述。
+- ✅ 新增 `AGENTS.md`：记录架构总览、核心功能、关键模块索引、开发命令与修改注意事项。
+- ✅ 版本号统一升级到 0.3.0：`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
+- ✅ `RELEASES.md` 补充 v0.3.0 发布说明。
+
+---
+
 ## 版本 v0.1.1 (2026-03-31)
 
 ### Bug 修复

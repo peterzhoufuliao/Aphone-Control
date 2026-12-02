@@ -2,6 +2,16 @@
 
 本文档记录面向使用者的版本发布说明。开发过程中的细节记录见 `CHANGELOG.md`。
 
+## v0.3.0
+
+### 发布重点
+
+- README 全面重写，与当前实际架构对齐： scrcpy H.264 直传 + WebCodecs 解码、三通道通信、设备轮询与群控链路、当前实现说明。
+- 新增 `AGENTS.md`，沉淀项目架构、模块索引、开发命令与修改注意事项，供开发者和 AI 编码助手使用。
+- 统一版本号至 0.3.0（package.json、package-lock.json、tauri.conf.json、Cargo.toml、Cargo.lock）。
+
+---
+
 ## v0.2.1 - 2026-05-27
 
 ### 发布重点
