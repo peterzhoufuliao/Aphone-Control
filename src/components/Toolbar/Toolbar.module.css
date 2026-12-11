@@ -167,3 +167,5 @@
   word-break: break-all;
   flex: 1;
 }
+
+.scriptBtn { border-radius: var(--radius-sm); border: 1px solid var(--border); height: 28px; padding: 0 10px; }

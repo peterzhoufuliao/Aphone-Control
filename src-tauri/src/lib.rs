@@ -1,5 +1,6 @@
 pub mod adb;
 mod config;
+mod scripts;
 mod state;
 mod ws;
 
@@ -9,6 +10,9 @@ use adb::server::{poll_all_servers, AdbServer};
 use adb::stream::{start_stream_loop, stop_stream_loop, StreamOptions};
 use config::{load_servers, save_servers, ServerConfig};
 use state::{AppState, ADB_PERMITS};
+use scripts::model::ScriptDefinition;
+use scripts::runner::{self, RunHandle, DeviceTarget};
+use tokio_util::sync::CancellationToken;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +20,7 @@ use tauri::{AppHandle, Manager, State};
 
 use ws::{bind_ws_listener, run_ws_server, WsHub};
 
-// ── Server management ────────────────────────────────────────────────────────
+// 閳光偓閳光偓 Server management 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn add_server(
@@ -86,7 +90,7 @@ async fn get_servers(state: State<'_, AppState>) -> Result<Vec<AdbServer>, Strin
     Ok(state.servers.lock().await.clone())
 }
 
-// ── Stream preview (scrcpy) ─────────────────────────────────────────────────
+// 閳光偓閳光偓 Stream preview (scrcpy) 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn start_stream(
@@ -143,7 +147,7 @@ async fn stop_stream(
     Ok(())
 }
 
-// ── Group control ────────────────────────────────────────────────────────────
+// 閳光偓閳光偓 Group control 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[derive(serde::Deserialize, Clone)]
 pub struct DeviceResolution {
@@ -713,7 +717,7 @@ async fn wake_up_devices(serials: Vec<DeviceResolution>) -> Result<Vec<CommandRe
     Ok(results)
 }
 
-// ── scrcpy control ───────────────────────────────────────────────────────────
+// 閳光偓閳光偓 scrcpy control 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn scrcpy_tap(
@@ -825,7 +829,7 @@ async fn scrcpy_swipe(
     })
 }
 
-// ── scrcpy ───────────────────────────────────────────────────────────────────
+// 閳光偓閳光偓 scrcpy 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn launch_scrcpy(
@@ -849,7 +853,7 @@ async fn launch_scrcpy(
     Ok(())
 }
 
-// ── Refresh devices ──────────────────────────────────────────────────────────
+// 閳光偓閳光偓 Refresh devices 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn refresh_devices(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
@@ -858,7 +862,7 @@ async fn refresh_devices(state: State<'_, AppState>, app: AppHandle) -> Result<(
     Ok(())
 }
 
-// ── Shell command ─────────────────────────────────────────────────────────────
+// 閳光偓閳光偓 Shell command 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn run_shell_devices(
@@ -898,15 +902,109 @@ async fn run_shell_devices(
     Ok(results)
 }
 
-// ── Config ───────────────────────────────────────────────────────────────────
+// 閳光偓閳光偓 Config 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
 #[tauri::command]
 async fn load_config(state: State<'_, AppState>) -> Result<Vec<AdbServer>, String> {
     Ok(state.servers.lock().await.clone())
 }
 
-// ── App entry ────────────────────────────────────────────────────────────────
+// 閳光偓閳光偓 App entry 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 
+// 鈹€鈹€ Scripts (MVP) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+
+#[derive(serde::Deserialize, Clone)]
+pub struct RunScriptArgs {
+    pub script: ScriptDefinition,
+    pub target_serials: Option<Vec<String>>,
+}
+
+#[tauri::command]
+async fn list_scripts_cmd() -> Result<Vec<ScriptDefinition>, String> {
+    scripts::storage::list_scripts()
+}
+
+#[tauri::command]
+async fn save_script_cmd(script: ScriptDefinition) -> Result<ScriptDefinition, String> {
+    scripts::storage::save_script(script)
+}
+
+#[tauri::command]
+async fn delete_script_cmd(id: String) -> Result<(), String> {
+    scripts::storage::delete_script(&id)
+}
+
+#[tauri::command]
+async fn import_script_cmd(content: String) -> Result<ScriptDefinition, String> {
+    let mut script: ScriptDefinition = serde_json::from_str(&content).map_err(|e| format!("parse script failed: {}", e))?;
+    if script.id.trim().is_empty() {
+        script.id = format!("script_{}", uuid::Uuid::new_v4());
+    }
+    scripts::storage::save_script(script)
+}
+
+#[derive(serde::Deserialize, Clone)]
+pub struct ScriptTargetDevice {
+    pub serial: String,
+    pub width: u32,
+    pub height: u32,
+    pub server_host: String,
+    pub server_port: u16,
+}
+
+#[tauri::command]
+async fn run_script_with_targets(
+    script: ScriptDefinition,
+    targets: Vec<ScriptTargetDevice>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<String, String> {
+    scripts::model::validate_script(&script)?;
+    if targets.is_empty() {
+        return Err("no target devices".into());
+    }
+
+    let run_id = format!("run_{}", uuid::Uuid::new_v4());
+    let cancel = CancellationToken::new();
+    {
+        let mut runs = state.script_runs.lock().await;
+        runs.insert(run_id.clone(), RunHandle { cancel: cancel.clone() });
+    }
+
+    let devices: Vec<DeviceTarget> = targets.into_iter().map(|t| DeviceTarget {
+        serial: t.serial,
+        width: t.width,
+        height: t.height,
+        server_host: t.server_host,
+        server_port: t.server_port,
+    }).collect();
+
+    let state_arc = Arc::new(AppState {
+        servers: Arc::clone(&state.servers),
+        stream_tokens: Arc::clone(&state.stream_tokens),
+        control_sockets: Arc::clone(&state.control_sockets),
+        adb_semaphore: Arc::clone(&state.adb_semaphore),
+        script_runs: Arc::clone(&state.script_runs),
+    });
+
+    let run_id_clone = run_id.clone();
+    tauri::async_runtime::spawn(async move {
+        runner::run_script(app, state_arc, run_id_clone, script, devices, cancel).await;
+    });
+
+    Ok(run_id)
+}
+
+#[tauri::command]
+async fn cancel_script_cmd(run_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let runs = state.script_runs.lock().await;
+    if let Some(handle) = runs.get(&run_id) {
+        handle.cancel.cancel();
+        Ok(())
+    } else {
+        Err("run not found".into())
+    }
+}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Ensure adb/scrcpy are findable in bundled macOS app
@@ -957,6 +1055,12 @@ pub fn run() {
             run_shell_devices,
             load_config,
             refresh_devices,
+            list_scripts_cmd,
+            save_script_cmd,
+            delete_script_cmd,
+            import_script_cmd,
+            run_script_with_targets,
+            cancel_script_cmd,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -989,3 +1093,14 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+
+
+
+
+
+
+
+
+
+

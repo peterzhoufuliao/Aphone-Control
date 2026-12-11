@@ -4,6 +4,7 @@ import { useStore } from './store';
 import { useDevices } from './hooks/useDevices';
 import { useStreamEvents } from './hooks/useStreamEvents';
 import { useStream } from './hooks/useStream';
+import { useScriptEvents } from './hooks/useScriptEvents';
 import { Sidebar } from './components/Sidebar/Sidebar';
 import { DeviceGrid } from './components/DeviceGrid/DeviceGrid';
 import { Toolbar } from './components/Toolbar/Toolbar';
@@ -15,6 +16,7 @@ export default function App() {
 
   useDevices();
   useStreamEvents();
+  useScriptEvents();
   useStream();
 
   useEffect(() => {

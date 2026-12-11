@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 
 use crate::adb::server::AdbServer;
 use crate::adb::stream::{ControlSockets, StreamTokens};
+use crate::scripts::runner::RunHandle;
 
 pub const ADB_PERMITS: u32 = 12;
 
@@ -11,6 +14,7 @@ pub struct AppState {
     pub stream_tokens: StreamTokens,
     pub control_sockets: ControlSockets,
     pub adb_semaphore: Arc<Semaphore>,
+    pub script_runs: Arc<Mutex<HashMap<String, RunHandle>>>,
 }
 
 impl AppState {
@@ -20,6 +24,7 @@ impl AppState {
             stream_tokens: crate::adb::stream::new_tokens(),
             control_sockets: crate::adb::stream::new_control_sockets(),
             adb_semaphore: Arc::new(Semaphore::new(ADB_PERMITS as usize)),
+            script_runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

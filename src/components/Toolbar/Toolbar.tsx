@@ -2,12 +2,13 @@ import { useState, useRef } from 'react';
 import { useAdbCommands } from '../../hooks/useAdbCommands';
 import { useStore } from '../../store';
 import type { CommandResult } from '../../types';
+import { ScriptPanel } from './ScriptPanel';
 import styles from './Toolbar.module.css';
 
 const KEYS = [
   { label: '⌂', title: 'Home', code: 3 },
-  { label: '◁', title: 'Back', code: 4 },
-  { label: '□', title: 'Recents', code: 187 },
+  { label: '◀', title: 'Back', code: 4 },
+  { label: '▣', title: 'Recents', code: 187 },
   { label: '⏻', title: 'Power', code: 26 },
 ];
 
@@ -25,6 +26,8 @@ export function Toolbar() {
   const selectedCount = useStore((s) => s.selectedSerials.size);
   const groupInputBusy = useStore((s) => s.groupInputBusy);
   const setGroupInputBusy = useStore((s) => s.setGroupInputBusy);
+  const scriptPanelOpen = useStore((s) => s.scriptPanelOpen);
+  const setScriptPanelOpen = useStore((s) => s.setScriptPanelOpen);
 
   async function sendText() {
     if (!text.trim()) return;
@@ -116,6 +119,8 @@ export function Toolbar() {
 
   return (
     <div className={styles.toolbarWrap}>
+      {scriptPanelOpen && <ScriptPanel />}
+
       {/* Shell results overlay */}
       {shellResults && (
         <div className={styles.shellResults}>
@@ -178,6 +183,14 @@ export function Toolbar() {
             Shell
           </button>
         </div>
+
+        <button
+          className={`${styles.modeBtn} ${styles.scriptBtn} ${scriptPanelOpen ? styles.modeActive : ''}`}
+          onClick={() => setScriptPanelOpen(!scriptPanelOpen)}
+          title="脚本面板"
+        >
+          脚本
+        </button>
 
         {mode === 'text' ? (
           <div className={styles.textRow}>

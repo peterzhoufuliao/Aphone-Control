@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { AdbServer, Device } from '../types';
+import type { AdbServer, Device, ScriptDefinition, ScriptRunSnapshot } from '../types';
 
 const PAGE_SIZE = 200;
 
@@ -60,6 +60,14 @@ interface AppStore {
   // Overview mode
   overviewMode: boolean;
   setOverviewMode: (on: boolean) => void;
+
+  // Scripts (MVP)
+  scripts: ScriptDefinition[];
+  setScripts: (scripts: ScriptDefinition[]) => void;
+  activeRun: ScriptRunSnapshot | null;
+  setActiveRun: (run: ScriptRunSnapshot | null) => void;
+  scriptPanelOpen: boolean;
+  setScriptPanelOpen: (open: boolean) => void;
 }
 
 export const useStore = create<AppStore>((set) => ({
@@ -137,4 +145,11 @@ export const useStore = create<AppStore>((set) => ({
 
   overviewMode: false,
   setOverviewMode: (on) => set({ overviewMode: on }),
+
+  scripts: [],
+  setScripts: (scripts) => set({ scripts }),
+  activeRun: null,
+  setActiveRun: (run) => set({ activeRun: run }),
+  scriptPanelOpen: false,
+  setScriptPanelOpen: (open) => set({ scriptPanelOpen: open }),
 }));
